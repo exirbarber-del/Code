@@ -1,0 +1,1466 @@
+"use client"
+
+import { useState, useEffect, useCallback, useMemo } from "react"
+import {
+  Users,
+  Search,
+  Edit,
+  Trash2,
+  UserPlus,
+  Shield,
+  Mail,
+  Phone,
+  Eye,
+  EyeOff,
+  RefreshCw,
+  Download,
+  Upload,
+  Key,
+  UserCheck,
+  UserX,
+  CheckCircle,
+  XCircle,
+  Lock,
+  AlertTriangle,
+  Calculator,
+  List,
+  FileText,
+  Clock,
+  Calendar
+} from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { Badge } from "@/components/ui/badge"
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { Switch } from "@/components/ui/switch"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Checkbox } from "@/components/ui/checkbox"
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
+import { Progress } from "@/components/ui/progress"
+import { User as UserType, ApiResponse, PaginatedResponse } from "@/lib/types"
+import { useNotificationManager } from "@/components/notifications"
+import { toPersianNumber } from "@/lib/persian-utils"
+
+interface UserManagementFormProps {
+  onBack?: () => void
+}
+
+interface UserFormData {
+  id?: number
+  username: string
+  password?: string
+  confirmPassword?: string
+  fullName: string
+  email: string
+  role: UserType['role']
+  isActive: boolean
+  permissions: string[]
+  phone?: string
+}
+
+interface PasswordStrength {
+  score: number
+  label: string
+  color: string
+}
+
+interface ValidationErrors {
+  [key: string]: string
+}
+
+const ROLE_PERMISSIONS = {
+  admin: ['all'],
+  accountant: ['salary', 'reports', 'payslip', 'insurance', 'tax', 'bank'],
+  hr: ['personnel', 'attendance', 'leave', 'reports'],
+  viewer: ['reports']
+} as const
+
+const ROLE_LABELS: Record<UserType['role'], string> = {
+  admin: 'مدیر سیستم',
+  accountant: 'حسابدار',
+  hr: 'مدیر منابع انسانی',
+  viewer: 'مشاهده‌کننده'
+}
+
+const PERMISSION_LABELS: Record<string, string> = {
+  all: 'همه دسترسی‌ها',
+  salary: 'حقوق',
+  reports: 'گزارش‌ها',
+  payslip: 'فیش حقوقی',
+  insurance: 'بیمه',
+  tax: 'مالیات',
+  bank: 'بانک',
+  personnel: 'پرسنل',
+  attendance: 'حضور و غیاب',
+  leave: 'مرخصی'
+}
+
+const getPermissionIcon = (permission: string) => {
+  const icons = {
+    all: Shield,
+    salary: Calculator,
+    reports: FileText,
+    payslip: FileText,
+    insurance: Shield,
+    tax: Calculator,
+    bank: Calculator,
+    personnel: Users,
+    attendance: Clock,
+    leave: Calendar
+  }
+  return icons[permission as keyof typeof icons] || Shield
+}
+
+// تابع محاسبه قدرت رمز عبور
+const calculatePasswordStrength = (password: string): PasswordStrength => {
+  if (!password) return { score: 0, label: 'خیلی ضعیف', color: 'bg-red-500' }
+  
+  let score = 0
+  
+  // طول رمز عبور
+  if (password.length >= 8) score += 25
+  if (password.length >= 12) score += 15
+  
+  // حروف بزرگ و کوچک
+  if (/[a-z]/.test(password) && /[A-Z]/.test(password)) score += 20
+  
+  // اعداد
+  if (/\d/.test(password)) score += 20
+  
+  // کاراکترهای خاص
+  if (/[!@#$%^&*()_+\-=\[\]{};':"\\|,.<>\/?]/.test(password)) score += 20
+  
+  if (score < 40) return { score, label: 'ضعیف', color: 'bg-red-500' }
+  if (score < 60) return { score, label: 'متوسط', color: 'bg-yellow-500' }
+  if (score < 80) return { score, label: 'خوب', color: 'bg-blue-500' }
+  return { score, label: 'عالی', color: 'bg-green-500' }
+}
+
+// تابع اعتبارسنجی ایمیل
+const validateEmail = (email: string): boolean => {
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+  return emailRegex.test(email)
+}
+
+// تابع اعتبارسنجی شماره تلفن ایران
+const validatePhone = (phone: string): boolean => {
+  const phoneRegex = /^(\+98|0)?9\d{9}$/
+  return phoneRegex.test(phone)
+}
+
+export default function UserManagementForm({ onBack }: UserManagementFormProps) {
+  const { addNotification } = useNotificationManager()
+  
+  // State management
+  const [users, setUsers] = useState<UserType[]>([])
+  const [loading, setLoading] = useState(true)
+  const [searchQuery, setSearchQuery] = useState("")
+  const [roleFilter, setRoleFilter] = useState<string>("")
+  const [statusFilter, setStatusFilter] = useState<string>("")
+  const [currentPage, setCurrentPage] = useState(1)
+  const [totalPages, setTotalPages] = useState(1)
+  const [totalUsers, setTotalUsers] = useState(0)
+  const [selectedUsers, setSelectedUsers] = useState<number[]>([])
+  const [showUserDialog, setShowUserDialog] = useState(false)
+  const [showPasswordDialog, setShowPasswordDialog] = useState(false)
+  const [showDeleteDialog, setShowDeleteDialog] = useState(false)
+  const [showBulkDeleteDialog, setShowBulkDeleteDialog] = useState(false)
+  const [editingUser, setEditingUser] = useState<UserType | null>(null)
+  const [resettingPasswordFor, setResettingPasswordFor] = useState<UserType | null>(null)
+  const [deletingUser, setDeletingUser] = useState<UserType | null>(null)
+  const [showPassword, setShowPassword] = useState(false)
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false)
+  const [activeTab, setActiveTab] = useState("basic")
+  
+  const [formData, setFormData] = useState<UserFormData>({
+    username: "",
+    fullName: "",
+    email: "",
+    role: "viewer",
+    isActive: true,
+    permissions: []
+  })
+  
+  const [errors, setErrors] = useState<ValidationErrors>({})
+  const [passwordData, setPasswordData] = useState({
+    newPassword: "",
+    confirmPassword: "",
+    currentPassword: ""
+  })
+
+  // محاسبه قدرت رمز عبور
+  const passwordStrength = useMemo(() => {
+    const password = editingUser ? passwordData.newPassword : formData.password || ""
+    return calculatePasswordStrength(password)
+  }, [editingUser, passwordData.newPassword, formData.password])
+
+  // Load users with debounce
+  const loadUsers = useCallback(async () => {
+    try {
+      setLoading(true)
+      
+      const token = localStorage.getItem('authToken')
+      if (!token) {
+        addNotification({
+          type: "error",
+          title: "خطا",
+          message: "توکن احراز هویت یافت نشد"
+        })
+        return
+      }
+
+      const params = new URLSearchParams({
+        page: currentPage.toString(),
+        limit: "10",
+        ...(searchQuery && { search: searchQuery }),
+        ...(roleFilter && { role: roleFilter }),
+        ...(statusFilter && { status: statusFilter })
+      })
+
+      const response = await fetch(`/api/users?${params}`, {
+        headers: {
+          'Authorization': `Bearer ${token}`
+        }
+      })
+
+      if (!response.ok) {
+        throw new Error('Failed to fetch users')
+      }
+
+      const data: PaginatedResponse<UserType> = await response.json()
+      
+      if (data.success && data.data) {
+        setUsers(data.data)
+        setTotalPages(data.pagination?.totalPages || 1)
+        setTotalUsers(data.pagination?.total || 0)
+      } else {
+        throw new Error(data.message || 'خطا در بارگذاری کاربران')
+      }
+      
+    } catch (error) {
+      console.error("Error loading users:", error)
+      
+      addNotification({
+        type: "warning",
+        title: "هشدار",
+        message: "بارگذاری کاربران از داده‌های آزمایشی. API در دسترس نیست."
+      })
+
+      // Fallback to mock data
+      let filteredUsers = [
+        {
+          id: 1,
+          username: 'admin',
+          passwordHash: '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi',
+          fullName: 'مدیر سیستم',
+          email: 'admin@company.ir',
+          role: 'admin' as const,
+          permissions: ['all'],
+          createdAt: '2023-01-01T00:00:00Z',
+          updatedAt: '2023-01-01T00:00:00Z',
+          isActive: true,
+          lastLogin: '2023-12-26T14:30:00Z'
+        },
+        {
+          id: 2,
+          username: 'accountant',
+          passwordHash: '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi',
+          fullName: 'حسابدار ارشد',
+          email: 'accountant@company.ir',
+          role: 'accountant' as const,
+          permissions: ['salary', 'reports', 'payslip', 'insurance', 'tax', 'bank'],
+          createdAt: '2023-02-15T00:00:00Z',
+          updatedAt: '2023-02-15T00:00:00Z',
+          isActive: true,
+          lastLogin: '2023-12-26T09:15:00Z'
+        },
+        {
+          id: 3,
+          username: 'hr',
+          passwordHash: '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi',
+          fullName: 'مدیر منابع انسانی',
+          email: 'hr@company.ir',
+          role: 'hr' as const,
+          permissions: ['personnel', 'attendance', 'leave', 'reports'],
+          createdAt: '2023-03-10T00:00:00Z',
+          updatedAt: '2023-03-10T00:00:00Z',
+          isActive: true,
+          lastLogin: '2023-12-25T16:45:00Z'
+        },
+        {
+          id: 4,
+          username: 'viewer',
+          passwordHash: '$2a$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi',
+          fullName: 'کاربر مشاهده کننده',
+          email: 'viewer@company.ir',
+          role: 'viewer' as const,
+          permissions: ['reports'],
+          createdAt: '2023-04-05T00:00:00Z',
+          updatedAt: '2023-04-05T00:00:00Z',
+          isActive: false,
+          lastLogin: '2023-12-20T11:20:00Z'
+        }
+      ] as UserType[]
+
+      // Apply filters
+      if (searchQuery) {
+        const searchLower = searchQuery.toLowerCase()
+        filteredUsers = filteredUsers.filter(user => 
+          user.fullName.toLowerCase().includes(searchLower) ||
+          user.username.toLowerCase().includes(searchLower) ||
+          user.email.toLowerCase().includes(searchLower)
+        )
+      }
+
+      if (roleFilter) {
+        filteredUsers = filteredUsers.filter(user => user.role === roleFilter)
+      }
+
+      if (statusFilter) {
+        const isActive = statusFilter === 'active'
+        filteredUsers = filteredUsers.filter(user => user.isActive === isActive)
+      }
+
+      const total = filteredUsers.length
+      const pages = Math.ceil(total / 10)
+      const offset = (currentPage - 1) * 10
+      const paginatedUsers = filteredUsers.slice(offset, offset + 10)
+
+      setUsers(paginatedUsers)
+      setTotalPages(pages)
+      setTotalUsers(total)
+    } finally {
+      setLoading(false)
+    }
+  }, [currentPage, searchQuery, roleFilter, statusFilter, addNotification])
+
+  useEffect(() => {
+    const timeoutId = setTimeout(() => {
+      loadUsers()
+    }, 300) // Debounce
+
+    return () => clearTimeout(timeoutId)
+  }, [loadUsers])
+
+  // Form validation
+  const validateForm = (): boolean => {
+    const newErrors: ValidationErrors = {}
+
+    // Username validation
+    if (!formData.username.trim()) {
+      newErrors.username = "نام کاربری الزامی است"
+    } else if (formData.username.length < 3) {
+      newErrors.username = `نام کاربری باید حداقل ${toPersianNumber(3)} کاراکتر باشد`
+    } else if (!/^[a-zA-Z0-9_]+$/.test(formData.username)) {
+      newErrors.username = "نام کاربری فقط می‌تواند شامل حروف انگلیسی، اعداد و _ باشد"
+    }
+
+    // Full name validation
+    if (!formData.fullName.trim()) {
+      newErrors.fullName = "نام کامل الزامی است"
+    } else if (formData.fullName.length < 3) {
+      newErrors.fullName = `نام کامل باید حداقل ${toPersianNumber(3)} کاراکتر باشد`
+    }
+
+    // Email validation
+    if (!formData.email.trim()) {
+      newErrors.email = "ایمیل الزامی است"
+    } else if (!validateEmail(formData.email)) {
+      newErrors.email = "فرمت ایمیل معتبر نیست"
+    }
+
+    // Phone validation (optional)
+    if (formData.phone && !validatePhone(formData.phone)) {
+      newErrors.phone = "شماره تلفن معتبر نیست (مثال: 09123456789)"
+    }
+
+    // Password validation (only for new users)
+    if (!editingUser) {
+      if (!formData.password) {
+        newErrors.password = "رمز عبور الزامی است"
+      } else {
+        if (formData.password.length < 8) {
+          newErrors.password = `رمز عبور باید حداقل ${toPersianNumber(8)} کاراکتر باشد`
+        }
+        if (!/[a-z]/.test(formData.password)) {
+          newErrors.password = "رمز عبور باید حداقل یک حرف کوچک داشته باشد"
+        }
+        if (!/[A-Z]/.test(formData.password)) {
+          newErrors.password = "رمز عبور باید حداقل یک حرف بزرگ داشته باشد"
+        }
+        if (!/\d/.test(formData.password)) {
+          newErrors.password = "رمز عبور باید حداقل یک عدد داشته باشد"
+        }
+      }
+      
+      if (formData.password !== formData.confirmPassword) {
+        newErrors.confirmPassword = "رمز عبور و تکرار آن مطابقت ندارند"
+      }
+    }
+
+    setErrors(newErrors)
+    return Object.keys(newErrors).length === 0
+  }
+
+  // Handle form submission
+  const handleSaveUser = async () => {
+    if (!validateForm()) {
+      addNotification({
+        type: "error",
+        title: "خطا در اعتبارسنجی",
+        message: "لطفاً خطاهای فرم را برطرف کنید"
+      })
+      return
+    }
+
+    try {
+      setLoading(true)
+
+      // Simulate API call for demo purposes
+      // در محیط واقعی، این قسمت را uncomment کنید:
+      /*
+      const token = localStorage.getItem('authToken')
+      if (!token) {
+        addNotification({
+          type: "error",
+          title: "خطا",
+          message: "توکن احراز هویت یافت نشد"
+        })
+        setLoading(false)
+        return
+      }
+
+      const payload: Record<string, any> = {
+        username: formData.username,
+        fullName: formData.fullName,
+        email: formData.email,
+        role: formData.role,
+        isActive: formData.isActive,
+        permissions: formData.permissions,
+        ...(formData.phone && { phone: formData.phone })
+      }
+
+      if (formData.password && !editingUser) {
+        payload.password = formData.password
+      }
+
+      let url = '/api/users'
+      let method = 'POST'
+
+      if (editingUser) {
+        url = `/api/users/${editingUser.id}`
+        method = 'PUT'
+      }
+
+      const response = await fetch(url, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`
+        },
+        body: JSON.stringify(payload)
+      })
+
+      if (!response.ok) {
+        const errorData = await response.json()
+        throw new Error(errorData.message || 'خطا در ذخیره کاربر')
+      }
+      */
+
+      // Simulate API delay
+      await new Promise(resolve => setTimeout(resolve, 1000))
+
+      // Create new user object for demo
+      const newUser: UserType = {
+        id: editingUser?.id || Date.now(),
+        username: formData.username,
+        passwordHash: '$2a$10$...',
+        fullName: formData.fullName,
+        email: formData.email,
+        role: formData.role,
+        permissions: formData.permissions,
+        createdAt: editingUser?.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        isActive: formData.isActive,
+        phone: formData.phone,
+        lastLogin: editingUser?.lastLogin
+      }
+
+      if (editingUser) {
+        // Update existing user
+        setUsers(prev => prev.map(u => u.id === editingUser.id ? newUser : u))
+      } else {
+        // Add new user
+        setUsers(prev => [newUser, ...prev])
+        setTotalUsers(prev => prev + 1)
+      }
+
+      addNotification({
+        type: "success",
+        title: "موفقیت",
+        message: editingUser ? "کاربر با موفقیت به‌روزرسانی شد" : "کاربر جدید با موفقیت ایجاد شد"
+      })
+      
+      setShowUserDialog(false)
+      setEditingUser(null)
+      resetForm()
+    } catch (error) {
+      console.error("Error saving user:", error)
+      addNotification({
+        type: "error",
+        title: "خطا",
+        message: error instanceof Error ? error.message : "خطا در ذخیره کاربر"
+      })
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // Handle password reset
+  const handleResetPassword = async () => {
+    if (!passwordData.newPassword) {
+      addNotification({
+        type: "error",
+        title: "خطا",
+        message: "رمز عبور جدید الزامی است"
+      })
+      return
+    }
+
+    if (passwordData.newPassword.length < 8) {
+      addNotification({
+        type: "error",
+        title: "خطا",
+        message: `رمز عبور باید حداقل ${toPersianNumber(8)} کاراکتر باشد`
+      })
+      return
+    }
+
+    if (passwordData.newPassword !== passwordData.confirmPassword) {
+      addNotification({
+        type: "error",
+        title: "خطا",
+        message: "رمز عبور جدید و تکرار آن باید یکسان باشند"
+      })
+      return
+    }
+
+    try {
+      setLoading(true)
+
+      // Simulate API delay
+      await new Promise(resolve => setTimeout(resolve, 1000))
+
+      addNotification({
+        type: "success",
+        title: "موفقیت",
+        message: "رمز عبور با موفقیت تغییر کرد"
+      })
+      
+      setShowPasswordDialog(false)
+      setResettingPasswordFor(null)
+      setPasswordData({ newPassword: "", confirmPassword: "", currentPassword: "" })
+    } catch (error) {
+      console.error("Error resetting password:", error)
+      addNotification({
+        type: "error",
+        title: "خطا",
+        message: error instanceof Error ? error.message : "خطا در تغییر رمز عبور"
+      })
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // Handle delete user
+  const handleDeleteUser = async (user?: UserType) => {
+    const userToDelete = user || deletingUser
+    if (!userToDelete) return
+
+    try {
+      setLoading(true)
+
+      // Simulate API delay
+      await new Promise(resolve => setTimeout(resolve, 500))
+
+      // Remove user from list
+      setUsers(prev => prev.filter(u => u.id !== userToDelete.id))
+      setTotalUsers(prev => prev - 1)
+
+      addNotification({
+        type: "success",
+        title: "موفقیت",
+        message: "کاربر با موفقیت حذف شد"
+      })
+      
+      setShowDeleteDialog(false)
+      setDeletingUser(null)
+    } catch (error) {
+      console.error("Error deleting user:", error)
+      addNotification({
+        type: "error",
+        title: "خطا",
+        message: error instanceof Error ? error.message : "خطا در حذف کاربر"
+      })
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // Handle bulk delete
+  const handleBulkDelete = async () => {
+    if (selectedUsers.length === 0) return
+
+    try {
+      setLoading(true)
+
+      // Simulate API delay
+      await new Promise(resolve => setTimeout(resolve, 800))
+
+      // Remove selected users
+      setUsers(prev => prev.filter(u => !selectedUsers.includes(u.id)))
+      setTotalUsers(prev => prev - selectedUsers.length)
+
+      addNotification({
+        type: "success",
+        title: "موفقیت",
+        message: `${toPersianNumber(selectedUsers.length)} کاربر با موفقیت حذف شدند`
+      })
+      
+      setShowBulkDeleteDialog(false)
+      setSelectedUsers([])
+    } catch (error) {
+      console.error("Error bulk deleting:", error)
+      addNotification({
+        type: "error",
+        title: "خطا",
+        message: error instanceof Error ? error.message : "خطا در حذف کاربران"
+      })
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // Handle bulk activate/deactivate
+  const handleBulkStatusChange = async (activate: boolean) => {
+    if (selectedUsers.length === 0) return
+
+    try {
+      setLoading(true)
+
+      // Simulate API delay
+      await new Promise(resolve => setTimeout(resolve, 600))
+
+      // Update users status
+      setUsers(prev => prev.map(u => 
+        selectedUsers.includes(u.id) 
+          ? { ...u, isActive: activate }
+          : u
+      ))
+
+      addNotification({
+        type: "success",
+        title: "موفقیت",
+        message: `وضعیت ${toPersianNumber(selectedUsers.length)} کاربر با موفقیت تغییر کرد`
+      })
+      
+      setSelectedUsers([])
+    } catch (error) {
+      console.error("Error changing status:", error)
+      addNotification({
+        type: "error",
+        title: "خطا",
+        message: error instanceof Error ? error.message : "خطا در تغییر وضعیت"
+      })
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  // Reset form
+  const resetForm = () => {
+    setFormData({
+      username: "",
+      fullName: "",
+      email: "",
+      role: "viewer",
+      isActive: true,
+      permissions: []
+    })
+    setErrors({})
+    setActiveTab("basic")
+  }
+
+  // Open user dialog
+  const openUserDialog = (user?: UserType) => {
+    if (user) {
+      setEditingUser(user)
+      setFormData({
+        id: user.id,
+        username: user.username,
+        fullName: user.fullName,
+        email: user.email,
+        role: user.role,
+        isActive: user.isActive,
+        permissions: user.permissions,
+        phone: user.phone
+      })
+    } else {
+      setEditingUser(null)
+      resetForm()
+    }
+    setShowUserDialog(true)
+  }
+
+  // Get role badge
+  const getRoleBadge = (role: string) => {
+    const variants = {
+      admin: "bg-red-100 text-red-800 border-red-200",
+      accountant: "bg-blue-100 text-blue-800 border-blue-200",
+      hr: "bg-green-100 text-green-800 border-green-200",
+      viewer: "bg-gray-100 text-gray-800 border-gray-200"
+    }
+    const variant = variants[role as keyof typeof variants] || variants.viewer
+    return (
+      <Badge className={variant}>
+        {ROLE_LABELS[role as UserType['role']] || role}
+      </Badge>
+    )
+  }
+
+  // Toggle all users selection
+  const toggleAllUsers = () => {
+    if (selectedUsers.length === users.length) {
+      setSelectedUsers([])
+    } else {
+      setSelectedUsers(users.map(u => u.id))
+    }
+  }
+
+  // Toggle single user selection
+  const toggleUserSelection = (userId: number) => {
+    setSelectedUsers(prev =>
+      prev.includes(userId)
+        ? prev.filter(id => id !== userId)
+        : [...prev, userId]
+    )
+  }
+
+  // Statistics
+  const stats = useMemo(() => ({
+    total: totalUsers,
+    active: users.filter(u => u.isActive).length,
+    inactive: users.filter(u => !u.isActive).length,
+    admins: users.filter(u => u.role === 'admin').length
+  }), [users, totalUsers])
+
+  // Format date to Persian
+  const formatDate = (dateString?: string) => {
+    if (!dateString) return "ورود نشده"
+    
+    try {
+      const date = new Date(dateString)
+      return new Intl.DateTimeFormat('fa-IR', {
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric'
+      }).format(date)
+    } catch {
+      return "نامشخص"
+    }
+  }
+
+  return (
+    <div dir="rtl" className="min-h-screen bg-gray-50 p-6">
+      <div className="max-w-7xl mx-auto space-y-6">
+      {/* Header */}
+      <div className="bg-blue-600 rounded-xl p-4 text-white shadow-lg">
+        <div className="flex items-center justify-between">
+        <div className="flex items-center gap-4">
+            <Users className="w-6 h-6" />
+            <div>
+              <h1 className="text-xl font-bold">مدیریت کاربران</h1>
+              <p className="text-blue-100 text-sm mt-0.5">مدیریت و نظارت بر کاربران سیستم</p>
+            </div>
+          </div>
+        <div className="flex gap-2">
+          <Button onClick={loadUsers} variant="outline" size="sm" className="border-white/30 text-white hover:bg-white/10" disabled={loading}>
+            <RefreshCw className={`w-4 h-4 ml-2 ${loading ? 'animate-spin' : ''}`} />
+            بروزرسانی
+          </Button>
+          <Button onClick={() => openUserDialog()} className="bg-white text-blue-600 hover:bg-blue-50 gap-2 font-medium text-sm h-9">
+            <UserPlus className="w-4 h-4" />
+            کاربر جدید
+          </Button>
+        </div>
+      </div>
+
+      {/* Summary */}
+      <div className="bg-white rounded-lg border border-gray-200 shadow-sm p-3">
+        <div className="flex flex-wrap items-center justify-start gap-6 text-sm">
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-full bg-blue-100 flex items-center justify-center">
+              <Users className="w-4 h-4 text-blue-600" />
+            </div>
+            <span className="text-gray-500">کل کاربران:</span>
+            <span className="font-bold text-gray-800">{toPersianNumber(stats.total)}</span>
+          </div>
+          <div className="w-px h-6 bg-gray-200 hidden sm:block" />
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-full bg-green-100 flex items-center justify-center">
+              <UserCheck className="w-4 h-4 text-green-600" />
+            </div>
+            <span className="text-gray-500">فعال:</span>
+            <span className="font-bold text-green-600">{toPersianNumber(stats.active)}</span>
+          </div>
+          <div className="w-px h-6 bg-gray-200 hidden sm:block" />
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-full bg-orange-100 flex items-center justify-center">
+              <UserX className="w-4 h-4 text-orange-600" />
+            </div>
+            <span className="text-gray-500">غیرفعال:</span>
+            <span className="font-bold text-orange-600">{toPersianNumber(stats.inactive)}</span>
+          </div>
+          <div className="w-px h-6 bg-gray-200 hidden sm:block" />
+          <div className="flex items-center gap-2">
+            <div className="w-8 h-8 rounded-full bg-red-100 flex items-center justify-center">
+              <Shield className="w-4 h-4 text-red-600" />
+            </div>
+            <span className="text-gray-500">مدیران:</span>
+            <span className="font-bold text-red-600">{toPersianNumber(stats.admins)}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Statistic Cards (white) */}
+      <div className="p-4">
+        <div className="grid grid-cols-4 gap-4">
+          <Card className="bg-white">
+            <CardContent className="pt-4 text-center">
+              <Users className="w-8 h-8 mx-auto mb-2 text-blue-600" />
+              <div className="text-sm text-gray-600">کاربران فعال</div>
+              <div className="text-2xl font-bold text-green-700">{toPersianNumber(stats.active)}</div>
+            </CardContent>
+          </Card>
+          <Card className="bg-white">
+            <CardContent className="pt-4 text-center">
+              <Shield className="w-8 h-8 mx-auto mb-2 text-red-600" />
+              <div className="text-sm text-gray-600">مدیران</div>
+              <div className="text-2xl font-bold text-red-700">{toPersianNumber(stats.admins)}</div>
+            </CardContent>
+          </Card>
+          <Card className="bg-white">
+            <CardContent className="pt-4 text-center">
+              <UserX className="w-8 h-8 mx-auto mb-2 text-gray-600" />
+              <div className="text-sm text-gray-600">کاربران غیرفعال</div>
+              <div className="text-2xl font-bold text-gray-700">{toPersianNumber(stats.inactive)}</div>
+            </CardContent>
+          </Card>
+        </div>
+      </div>
+
+      {/* Filters */}
+      <Card className="bg-white shadow-sm">
+        <CardContent className="p-4">
+          <div className="flex flex-col lg:flex-row gap-4">
+            <div className="flex-1 min-w-64">
+              <div className="relative">
+                <Search className="absolute right-3 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-400" />
+                <Input
+                  placeholder="نام، نام‌کاربری یا ایمیل را جستجو کنید..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  className="pr-10 bg-gray-50 border-gray-200 text-gray-800 placeholder:text-gray-400 focus:border-blue-500 focus:ring-blue-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex gap-3">
+              <Select value={roleFilter || "all"} onValueChange={(value) => setRoleFilter(value === "all" ? "" : value)}>
+                <SelectTrigger className="w-40 bg-gray-50 border-gray-200 text-gray-700 flex-row-reverse">
+                  <Filter className="w-4 h-4 mr-2 text-gray-400" />
+                  <SelectValue placeholder="نقش" className="text-right" />
+                </SelectTrigger>
+                <SelectContent className="bg-white border-gray-200" align="end">
+                  <SelectItem value="all" className="flex-row-reverse text-right">همه نقش‌ها</SelectItem>
+                  <SelectItem value="admin" className="flex-row-reverse text-right">مدیر سیستم</SelectItem>
+                  <SelectItem value="accountant" className="flex-row-reverse text-right">حسابدار</SelectItem>
+                  <SelectItem value="hr" className="flex-row-reverse text-right">منابع انسانی</SelectItem>
+                  <SelectItem value="viewer" className="flex-row-reverse text-right">مشاهده‌کننده</SelectItem>
+                </SelectContent>
+              </Select>
+
+              <Select value={statusFilter || "all"} onValueChange={(value) => setStatusFilter(value === "all" ? "" : value)}>
+                <SelectTrigger className="w-36 bg-gray-50 border-gray-200 text-gray-700 flex-row-reverse">
+                  <Activity className="w-4 h-4 mr-2 text-gray-400" />
+                  <SelectValue placeholder="وضعیت" className="text-right" />
+                </SelectTrigger>
+                <SelectContent className="bg-white border-gray-200" align="end">
+                  <SelectItem value="all" className="flex-row-reverse text-right">
+                    همه
+                  </SelectItem>
+                  <SelectItem value="active" className="flex-row-reverse text-right">
+                    فعال
+                  </SelectItem>
+                  <SelectItem value="inactive" className="flex-row-reverse text-right">
+                    غیرفعال
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+
+              <Button
+                variant="outline"
+                size="icon"
+                onClick={() => setLoading(true)}
+                className="border-gray-200 text-gray-600 hover:bg-gray-100"
+              >
+                <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+              </Button>
+            </div>
+          </div>
+
+          {/* Bulk Actions */}
+          {selectedUsers.length > 0 && (
+            <div className="mt-4 flex items-center gap-3 p-3 bg-blue-50 rounded-lg border border-blue-200">
+              <span className="text-sm text-blue-700">{toPersianNumber(selectedUsers.length)} کاربر انتخاب شده</span>
+              <div className="flex gap-2 mr-auto">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="border-green-300 text-green-700 hover:bg-green-50 bg-white"
+                >
+                  <UserCheck className="w-4 h-4 ml-1" />
+                  فعال‌سازی
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="border-orange-300 text-orange-700 hover:bg-orange-50 bg-white"
+                >
+                  <UserX className="w-4 h-4 ml-1" />
+                  غیرفعال‌سازی
+                </Button>
+                <Button size="sm" className="bg-red-500 hover:bg-red-600 text-white">
+                  <Trash2 className="w-4 h-4 ml-1" />
+                  حذف
+                </Button>
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Table */}
+      <div className="bg-white rounded-b-lg overflow-hidden">
+        <Table>
+          <TableHeader>
+            <TableRow className="bg-gray-100">
+              <TableHead className="w-12">
+                <Checkbox
+                  checked={selectedUsers.length === users.length && users.length > 0}
+                  onCheckedChange={toggleAllUsers}
+                />
+              </TableHead>
+              <TableHead className="text-right">نام کاربری</TableHead>
+              <TableHead className="text-right">نام و نام خانوادگی</TableHead>
+              <TableHead className="text-right">ایمیل</TableHead>
+              <TableHead className="text-right">نقش</TableHead>
+              <TableHead className="text-right">وضعیت</TableHead>
+              <TableHead className="text-right">آخرین ورود</TableHead>
+              <TableHead className="text-right">تاریخ ایجاد</TableHead>
+              <TableHead className="text-right w-32">عملیات</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {loading ? (
+              <TableRow>
+                <TableCell colSpan={9} className="text-center py-8">
+                  <div className="flex items-center justify-center gap-2">
+                    <RefreshCw className="w-5 h-5 animate-spin" />
+                    در حال بارگذاری...
+                  </div>
+                </TableCell>
+              </TableRow>
+            ) : users.length === 0 ? (
+              <TableRow>
+                <TableCell colSpan={9} className="text-center py-8 text-gray-500">
+                  هیچ کاربری یافت نشد
+                </TableCell>
+              </TableRow>
+            ) : (
+              users.map((user) => (
+                <TableRow key={user.id} className="hover:bg-gray-50">
+                  <TableCell>
+                    <Checkbox
+                      checked={selectedUsers.includes(user.id)}
+                      onCheckedChange={() => toggleUserSelection(user.id)}
+                    />
+                  </TableCell>
+                  <TableCell className="font-medium">{user.username}</TableCell>
+                  <TableCell>{user.fullName}</TableCell>
+                  <TableCell className="flex items-center gap-2">
+                    <Mail className="w-4 h-4 text-gray-400" />
+                    {user.email}
+                  </TableCell>
+                  <TableCell>{getRoleBadge(user.role)}</TableCell>
+                  <TableCell>
+                    <Badge variant={user.isActive ? "default" : "secondary"}>
+                      {user.isActive ? "فعال" : "غیرفعال"}
+                    </Badge>
+                  </TableCell>
+                  <TableCell className="text-sm text-gray-600">
+                    {formatDate(user.lastLogin)}
+                  </TableCell>
+                  <TableCell className="text-sm text-gray-600">
+                    {formatDate(user.createdAt)}
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex gap-1">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => openUserDialog(user)}
+                        title="ویرایش"
+                      >
+                        <Edit className="w-4 h-4 text-blue-600" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setResettingPasswordFor(user)
+                          setShowPasswordDialog(true)
+                        }}
+                        title="تغییر رمز"
+                      >
+                        <Key className="w-4 h-4 text-green-600" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setDeletingUser(user)
+                          setShowDeleteDialog(true)
+                        }}
+                        title="حذف"
+                      >
+                        <Trash2 className="w-4 h-4 text-red-600" />
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      </div>
+
+      {/* Pagination */}
+      <div className="bg-white border-t px-4 py-3 flex items-center justify-between">
+        <div className="text-sm text-gray-600">
+          صفحه {toPersianNumber(currentPage)} از {toPersianNumber(totalPages)} (کل {toPersianNumber(totalUsers)} کاربر)
+        </div>
+        <div className="flex gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={currentPage === 1}
+            onClick={() => setCurrentPage(currentPage - 1)}
+          >
+            قبلی
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={currentPage === totalPages}
+            onClick={() => setCurrentPage(currentPage + 1)}
+          >
+            بعدی
+          </Button>
+        </div>
+      </div>
+
+      {/* User Form Dialog */}
+      <Dialog open={showUserDialog} onOpenChange={setShowUserDialog}>
+        <DialogContent className="max-w-4xl max-h-[90vh] overflow-y-auto" dir="rtl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Users className="w-5 h-5" />
+              {editingUser ? "ویرایش کاربر" : "ایجاد کاربر"}
+            </DialogTitle>
+          </DialogHeader>
+
+          <Tabs value={activeTab} onValueChange={setActiveTab} className="w-full">
+            <TabsList className="grid w-full grid-cols-3">
+              <TabsTrigger value="basic">اطلاعات پایه</TabsTrigger>
+              <TabsTrigger value="security">امنیت</TabsTrigger>
+              <TabsTrigger value="permissions">دسترسی‌ها</TabsTrigger>
+            </TabsList>
+
+            <TabsContent value="basic" className="space-y-4">
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <Label htmlFor="username">نام کاربری *</Label>
+                  <Input
+                    id="username"
+                    value={formData.username}
+                    onChange={(e) => setFormData(prev => ({ ...prev, username: e.target.value }))}
+                    className={`mt-1 ${errors.username ? "border-red-500" : ""}`}
+                    disabled={!!editingUser}
+                  />
+                  {errors.username && <p className="text-red-500 text-sm mt-1">{errors.username}</p>}
+                </div>
+
+                <div>
+                  <Label htmlFor="role">نقش *</Label>
+                  <Select
+                    value={formData.role}
+                    onValueChange={(value: UserType['role']) => {
+                      setFormData(prev => ({
+                        ...prev,
+                        role: value,
+                        permissions: [...(ROLE_PERMISSIONS[value] || [])]
+                      }))
+                    }}
+                  >
+                    <SelectTrigger className="mt-1">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="viewer">
+                        <div className="flex items-center gap-2">
+                          <Eye className="w-4 h-4" />
+                          مشاهده‌کننده
+                        </div>
+                      </SelectItem>
+                      <SelectItem value="hr">
+                        <div className="flex items-center gap-2">
+                          <Users className="w-4 h-4" />
+                          منابع انسانی
+                        </div>
+                      </SelectItem>
+                      <SelectItem value="accountant">
+                        <div className="flex items-center gap-2">
+                          <Calculator className="w-4 h-4" />
+                          حسابدار
+                        </div>
+                      </SelectItem>
+                      <SelectItem value="admin">
+                        <div className="flex items-center gap-2">
+                          <Shield className="w-4 h-4" />
+                          مدیر سیستم
+                        </div>
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div>
+                  <Label htmlFor="fullName">نام و نام خانوادگی *</Label>
+                  <Input
+                    id="fullName"
+                    value={formData.fullName}
+                    onChange={(e) => setFormData(prev => ({ ...prev, fullName: e.target.value }))}
+                    className={`mt-1 ${errors.fullName ? "border-red-500" : ""}`}
+                  />
+                  {errors.fullName && <p className="text-red-500 text-sm mt-1">{errors.fullName}</p>}
+                </div>
+
+                <div>
+                  <Label htmlFor="email">ایمیل *</Label>
+                  <div className="relative mt-1">
+                    <Mail className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                    <Input
+                      id="email"
+                      type="email"
+                      value={formData.email}
+                      onChange={(e) => setFormData(prev => ({ ...prev, email: e.target.value }))}
+                      className={`pr-10 ${errors.email ? "border-red-500" : ""}`}
+                    />
+                  </div>
+                  {errors.email && <p className="text-red-500 text-sm mt-1">{errors.email}</p>}
+                </div>
+
+                <div>
+                  <Label htmlFor="phone">تلفن</Label>
+                  <div className="relative mt-1">
+                    <Phone className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                    <Input
+                      id="phone"
+                      value={formData.phone || ""}
+                      onChange={(e) => setFormData(prev => ({ ...prev, phone: e.target.value }))}
+                      className={`pr-10 ${errors.phone ? "border-red-500" : ""}`}
+                      placeholder={toPersianNumber("09123456789")}
+                    />
+                  </div>
+                  {errors.phone && <p className="text-red-500 text-sm mt-1">{errors.phone}</p>}
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <Label>حساب فعال</Label>
+                  <div className="flex items-center gap-2">
+                    <Switch
+                      checked={formData.isActive}
+                      onCheckedChange={(checked) => setFormData(prev => ({ ...prev, isActive: checked }))}
+                    />
+                    <span className="text-sm">{formData.isActive ? "فعال" : "غیرفعال"}</span>
+                  </div>
+                </div>
+              </div>
+            </TabsContent>
+
+            <TabsContent value="security" className="space-y-4">
+              <div className="space-y-4">
+                {!editingUser && (
+                  <>
+                    <div>
+                      <Label htmlFor="password">رمز عبور *</Label>
+                      <div className="relative mt-1">
+                        <Input
+                          id="password"
+                          type={showPassword ? "text" : "password"}
+                          value={formData.password || ""}
+                          onChange={(e) => setFormData(prev => ({ ...prev, password: e.target.value }))}
+                          className={errors.password ? "border-red-500" : ""}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword(!showPassword)}
+                          className="absolute left-3 top-1/2 -translate-y-1/2"
+                        >
+                          {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                      {errors.password && <p className="text-red-500 text-sm mt-1">{errors.password}</p>}
+                      
+                      {formData.password && (
+                        <div className="mt-2">
+                          <div className="flex items-center justify-between text-sm mb-1">
+                            <span>قدرت رمز عبور:</span>
+                            <span className="font-medium">{passwordStrength.label}</span>
+                          </div>
+                          <Progress value={passwordStrength.score} className="h-2" />
+                        </div>
+                      )}
+                    </div>
+
+                    <div>
+                      <Label htmlFor="confirmPassword">تکرار رمز عبور *</Label>
+                      <div className="relative mt-1">
+                        <Input
+                          id="confirmPassword"
+                          type={showConfirmPassword ? "text" : "password"}
+                          value={formData.confirmPassword || ""}
+                          onChange={(e) => setFormData(prev => ({ ...prev, confirmPassword: e.target.value }))}
+                          className={errors.confirmPassword ? "border-red-500" : ""}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowConfirmPassword(!showConfirmPassword)}
+                          className="absolute left-3 top-1/2 -translate-y-1/2"
+                        >
+                          {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                      {errors.confirmPassword && <p className="text-red-500 text-sm mt-1">{errors.confirmPassword}</p>}
+                    </div>
+                  </>
+                )}
+
+                <Card className="bg-blue-50 border-blue-200">
+                  <CardHeader>
+                    <CardTitle className="text-sm flex items-center gap-2">
+                      <Lock className="w-4 h-4" />
+                      نیازمندی‌های رمز عبور
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="space-y-2 text-sm text-gray-600">
+                    <div className="flex items-center gap-2">
+                      <CheckCircle className="w-4 h-4 text-green-500" />
+                      حداقل {toPersianNumber(8)} کاراکتر
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <CheckCircle className="w-4 h-4 text-green-500" />
+                      شامل حروف بزرگ و کوچک
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <CheckCircle className="w-4 h-4 text-green-500" />
+                      شامل عدد
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <CheckCircle className="w-4 h-4 text-green-500" />
+                      شامل کاراکتر ویژه (!@#$%^&*)
+                    </div>
+                  </CardContent>
+                </Card>
+              </div>
+            </TabsContent>
+
+            <TabsContent value="permissions" className="space-y-4">
+              <div>
+                <Label>مجوزها</Label>
+                <div className="mt-2 p-4 bg-gray-50 rounded-lg">
+                  <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
+                    {formData.permissions.map((permission) => {
+                      const IconComponent = getPermissionIcon(permission)
+                      return (
+                        <span
+                          key={permission}
+                          className="px-3 py-1 bg-blue-100 text-blue-800 rounded-full text-sm flex items-center gap-2"
+                        >
+                          <IconComponent className="w-3 h-3" />
+                          {PERMISSION_LABELS[permission] || permission}
+                        </span>
+                      )
+                    })}
+                  </div>
+                </div>
+              </div>
+            </TabsContent>
+          </Tabs>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => {
+              setShowUserDialog(false)
+              resetForm()
+            }}>
+              لغو
+            </Button>
+            <Button onClick={handleSaveUser} className="bg-green-600 hover:bg-green-700" disabled={loading}>
+              {editingUser ? "به‌روزرسانی کاربر" : "ایجاد کاربر"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Password Reset Dialog */}
+      <Dialog open={showPasswordDialog} onOpenChange={setShowPasswordDialog}>
+        <DialogContent className="max-w-md" dir="rtl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Key className="w-5 h-5" />
+              تغییر رمز عبور - {resettingPasswordFor?.fullName}
+            </DialogTitle>
+          </DialogHeader>
+
+          <div className="space-y-4">
+            <div>
+              <Label htmlFor="currentPassword">رمز عبور فعلی</Label>
+              <Input
+                id="currentPassword"
+                type="password"
+                value={passwordData.currentPassword}
+                onChange={(e) => setPasswordData(prev => ({ ...prev, currentPassword: e.target.value }))}
+                className="mt-1"
+              />
+            </div>
+
+            <div>
+              <Label htmlFor="newPassword">رمز عبور جدید</Label>
+              <Input
+                id="newPassword"
+                type="password"
+                value={passwordData.newPassword}
+                onChange={(e) => setPasswordData(prev => ({ ...prev, newPassword: e.target.value }))}
+                className="mt-1"
+              />
+              {passwordData.newPassword && (
+                <div className="mt-2">
+                  <div className="flex items-center justify-between text-sm mb-1">
+                    <span>قدرت رمز عبور:</span>
+                    <span className="font-medium">{passwordStrength.label}</span>
+                  </div>
+                  <Progress value={passwordStrength.score} className="h-2" />
+                </div>
+              )}
+            </div>
+
+            <div>
+              <Label htmlFor="confirmNewPassword">تکرار رمز عبور جدید</Label>
+              <Input
+                id="confirmNewPassword"
+                type="password"
+                value={passwordData.confirmPassword}
+                onChange={(e) => setPasswordData(prev => ({ ...prev, confirmPassword: e.target.value }))}
+                className="mt-1"
+              />
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => {
+              setShowPasswordDialog(false)
+              setPasswordData({ newPassword: "", confirmPassword: "", currentPassword: "" })
+            }}>
+              لغو
+            </Button>
+            <Button onClick={handleResetPassword} className="bg-blue-600 hover:bg-blue-700" disabled={loading}>
+              تغییر رمز
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete User Dialog */}
+      <AlertDialog open={showDeleteDialog} onOpenChange={setShowDeleteDialog}>
+        <AlertDialogContent dir="rtl">
+          <AlertDialogHeader>
+            <AlertDialogTitle className="flex items-center gap-2">
+              <AlertTriangle className="w-5 h-5 text-red-600" />
+              حذف کاربر
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              آیا مطمئن هستید که می‌خواهید کاربر "{deletingUser?.fullName}" را حذف کنید؟ این عملیات قابل بازگشت نیست.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>لغو</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={() => handleDeleteUser()}
+              className="bg-red-600 hover:bg-red-700"
+            >
+              حذف
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Bulk Delete Dialog */}
+      <AlertDialog open={showBulkDeleteDialog} onOpenChange={setShowBulkDeleteDialog}>
+        <AlertDialogContent dir="rtl">
+          <AlertDialogHeader>
+            <AlertDialogTitle className="flex items-center gap-2">
+              <AlertTriangle className="w-5 h-5 text-red-600" />
+              حذف دسته‌جمعی
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              آیا مطمئن هستید که می‌خواهید {toPersianNumber(selectedUsers.length)} کاربر را حذف کنید؟ این عملیات قابل بازگشت نیست.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>لغو</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={handleBulkDelete}
+              className="bg-red-600 hover:bg-red-700"
+            >
+              حذف همه
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Back Button */}
+      {onBack && (
+        <div className="mt-4">
+          <Button onClick={onBack} className="bg-gray-500 hover:bg-gray-600">
+            بازگشت
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+}
